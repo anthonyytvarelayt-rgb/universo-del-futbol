@@ -76,6 +76,11 @@ function cuerpoSimulador(ambito) {
       responder({ tipo: 'temporada', k: msg.k, S: ultimo, M: foto() });
     } else if (msg.tipo === 'verano') {
       Mundo.verano(W, ultimo, rr);
+      // El motor solo mira las dos últimas temporadas enteras y quién ganó Europa en las cinco últimas:
+      // lo demás de la historia se suelta para que la foto y la memoria no crezcan unos 8 MB por año.
+      const h = W.historia;
+      if (h.length > 5) h.splice(0, h.length - 5);
+      for (let i = 0; i < h.length - 2; i++) if (h[i].R) h[i] = { europa: h[i].europa };
       // Lo que se queda en la historia del trabajador: solo lo que usa el año siguiente.
       responder({ tipo: 'verano', k: msg.k, S: ultimo, M: foto() });
     }
@@ -357,14 +362,33 @@ function fotos(modo, hacer) {
     } catch (e) { res(null); }
   });
 }
+// Cada temporada cerrada va en su propia entrada y se escribe una sola vez: una foto única con todas
+// pasaba del tope del navegador (unos 130 MB) hacia la séptima temporada y no se guardaba.
+const idFoto = () => `${VERSION_GUARDADO}|${semilla}|${numPartida}|${anioInicio}`;
+let cerradasEscritas = { id: '', n: 0 };
 const guardarFoto = (f) => {
   // La identidad pertenece a esta solicitud, aunque la transacción se abra después de cambiar de partida.
-  const foto = { version: VERSION_GUARDADO, semilla, numPartida, anio: anioInicio, k: f.k, W: f.W, rr: f.rr, cerradas: f.cerradas, teletipo: f.teletipo };
-  return fotos('readwrite', (st) => st.put(foto, 'ultima'));
+  const id = idFoto();
+  const foto = { version: VERSION_GUARDADO, semilla, numPartida, anio: anioInicio, k: f.k, W: f.W, rr: f.rr, nCerradas: f.cerradas.length, teletipo: f.teletipo, porPartes: true };
+  const desde = cerradasEscritas.id === id ? Math.min(cerradasEscritas.n, f.cerradas.length) : 0;
+  return fotos('readwrite', (st) => {
+    for (let i = desde; i < f.cerradas.length; i++) st.put({ id, V: f.cerradas[i] }, 'c' + i);
+    return st.put(foto, 'ultima');
+  }).then((x) => { if (x !== null) cerradasEscritas = { id, n: f.cerradas.length }; return x; });
 };
-const leerFoto = () => fotos('readonly', (st) => st.get('ultima'));
+const leerFoto = async () => {
+  const f = await fotos('readonly', (st) => st.get('ultima'));
+  if (!f || !f.porPartes) return f && f.cerradas ? f : null;
+  const id = `${f.version}|${f.semilla}|${f.numPartida}|${f.anio}`;
+  const partes = [];
+  await fotos('readonly', (st) => { for (let i = 0; i < f.nCerradas; i++) { const r = st.get('c' + i); r.onsuccess = () => { partes[i] = r.result; }; } return null; });
+  for (let i = 0; i < f.nCerradas; i++) if (!partes[i] || partes[i].id !== id) return null;
+  f.cerradas = partes.map((x) => x.V);
+  cerradasEscritas = { id, n: f.nCerradas };
+  return f;
+};
 async function borrarGuardada() {
-  await fotos('readwrite', (st) => st.delete('ultima'));
+  await fotos('readwrite', (st) => st.clear()); cerradasEscritas = { id: '', n: 0 };
   if (almacen) { try { await almacen.delete(); } catch (e) { /* nada */ } }
   try { localStorage.removeItem(CLAVE); } catch (e) { /* nada */ }
 }
